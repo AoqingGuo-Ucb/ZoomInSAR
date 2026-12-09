@@ -100,8 +100,8 @@ def parser() -> argparse.ArgumentParser:
                          help="Shared symmetric velocity limit in mm/year (default: 30).")
     command.add_argument("--transparency", type=float, default=35.0,
                          help="Percent transparency for velocity over the DEM (default: 35).")
-    command.add_argument("--point-lon", type=float, help="Representative point longitude.")
-    command.add_argument("--point-lat", type=float, help="Representative point latitude.")
+    command.add_argument("--point-lon", type=float, help="Shared ASF/ZoomInSAR point longitude in degrees.")
+    command.add_argument("--point-lat", type=float, help="Shared ASF/ZoomInSAR point latitude in degrees.")
     command.add_argument("--point-file", type=Path,
                          help="CSV or GeoJSON point file; defaults to representative_points.csv beside time series.")
     command.add_argument("--zoom-timeseries-dir", type=Path,
@@ -592,6 +592,15 @@ def select_common_representative_point(args: argparse.Namespace, asf_stack: np.n
     Failure to find a common ASF point is non-fatal: the caller can still plot
     the ZoomInSAR-only time series.
     """
+    if args.point_lon is not None:
+        point = (args.point_lon, args.point_lat)
+        series = asf_series_at_point(asf_stack, target, point)
+        if series is None:
+            raise ValueError(
+                f"Selected point {point} is outside the map or has fewer than two valid ASF "
+                "observations. Choose a point inside valid coverage on both maps."
+            )
+        return point, series
     try:
         candidates = representative_point_candidates(args)
     except (FileNotFoundError, ValueError):
@@ -614,7 +623,8 @@ def pixel_center(target: GridReference, row: int, col: int) -> tuple[float, floa
 
 
 def interactive_select_two_points(
-    args: argparse.Namespace, target: GridReference
+    args: argparse.Namespace, target: GridReference,
+    *, asf_dates: list[datetime] | None = None, asf_stack: np.ndarray | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Interactively inspect and confirm anomalous-change and normal-subsidence points.
 
@@ -665,13 +675,23 @@ def interactive_select_two_points(
     update_instructions()
 
     def on_click(event) -> None:
-        if event.inaxes is not map_ax or event.xdata is None or event.ydata is None:
+        if event.button != 1 or event.inaxes is not map_ax or event.xdata is None or event.ydata is None:
             return
+        # Require a fresh valid candidate after an unsuccessful click.
+        state["point"] = None
         point = (float(event.xdata), float(event.ydata))
+        preview_asf = None
         try:
             dates, values = load_zoom_timeseries(
                 args.zoom_timeseries_dir, args.zoom_data_dir, *point
             )
+            if state["stage"] == "deformation" and asf_stack is not None and asf_dates is not None:
+                candidate = asf_series_at_point(asf_stack, target, point)
+                if candidate is None:
+                    raise ValueError("Choose a point with at least two valid ASF observations.")
+                start, end = shared_point_window(asf_dates, candidate, dates, values)
+                preview_asf = restrict_to_date_range(asf_dates, candidate, start, end)
+                dates, values = restrict_to_date_range(dates, values, start, end)
         except Exception as error:
             print(f"Candidate could not be sampled: {error}")
             return
@@ -693,7 +713,10 @@ def interactive_select_two_points(
         state["point"] = point
 
         ts_ax.clear()
-        ts_ax.plot(dates, values, "o-", markersize=3, linewidth=1.2)
+        ts_ax.plot(dates, values, "o-", markersize=3, linewidth=1.2, label="ZoomInSAR")
+        if preview_asf is not None:
+            ts_ax.plot(*preview_asf, "k.-", linewidth=1.2, label="ASF/OPERA")
+            ts_ax.legend()
         ts_ax.axhline(0, color="0.65", linewidth=0.8)
         role = "Anomalous-change" if state["stage"] == "deformation" else "Normal subsidence"
         ts_ax.set_title(f"{role} candidate: {point[0]:.5f}, {point[1]:.5f}")
@@ -874,7 +897,10 @@ def load_zoom_timeseries(directory: Path, data_dir: Path, longitude: float, lati
     row, col = nearest_radar_pixel(data_dir, longitude, latitude)
     values = np.asarray(stack[:, row, col], dtype=float)
     values[~np.isfinite(values)] = np.nan
-    return dates, values - values[np.flatnonzero(np.isfinite(values))[0]]
+    valid = np.flatnonzero(np.isfinite(values))
+    if not len(valid):
+        raise ValueError(f"No valid ZoomInSAR time-series values at ({longitude}, {latitude}).")
+    return dates, values - values[valid[0]]
 
 
 def date_from_asf_filename(path: Path) -> datetime:
@@ -946,6 +972,25 @@ def load_auto_asf_stack(records: list[tuple[Path, datetime]], target: GridRefere
     return dates, np.stack([stitched[date] for date in dates], axis=0)
 
 
+def shared_point_window(
+    asf_dates: list[datetime], asf_values: np.ndarray,
+    zoom_dates: list[datetime], zoom_values: np.ndarray,
+) -> tuple[datetime, datetime]:
+    date_sets = [
+        [date for date, value in zip(dates, values) if np.isfinite(value)]
+        for dates, values in ((asf_dates, asf_values), (zoom_dates, zoom_values))
+    ]
+    if all(date_sets):
+        start = max(min(dates) for dates in date_sets)
+        end = min(max(dates) for dates in date_sets)
+        if all(sum(start <= date <= end for date in dates) >= 2 for dates in date_sets):
+            return start, end
+    raise ValueError(
+        "The selected point needs at least two valid observations from each product "
+        "within their shared date window. Choose another point."
+    )
+
+
 def restrict_to_date_range(dates: list[datetime], values: np.ndarray, start: datetime,
                            end: datetime) -> tuple[list[datetime], np.ndarray]:
     """Keep a point series within the same time interval used for both maps."""
@@ -1001,7 +1046,8 @@ def plot_zoom_timeseries(fig: pygmt.Figure, zoom_dates: list[datetime],
     span = max(0.01, float(np.nanmax(finite) - np.nanmin(finite)))
     ymin = float(np.nanmin(finite) - span * 0.15)
     ymax = float(np.nanmax(finite) + span * 0.15)
-    region = [min(zoom_dates).strftime("%Y-%m-%d"), max(zoom_dates).strftime("%Y-%m-%d"), ymin, ymax]
+    plot_dates = [*zoom_dates, *(asf_dates or [])]
+    region = [min(plot_dates).strftime("%Y-%m-%d"), max(plot_dates).strftime("%Y-%m-%d"), ymin, ymax]
     fig.basemap(
         region=region, projection="X25c/7c",
         frame=["pxa1Yf3o+lTime (YYYY)", "ya+lRelative LOS displacement (m)",
@@ -1019,6 +1065,10 @@ def plot_zoom_timeseries(fig: pygmt.Figure, zoom_dates: list[datetime],
 
 def main() -> None:
     args = parser().parse_args()
+    if (args.point_lon is None) != (args.point_lat is None):
+        raise ValueError("Provide both --point-lon and --point-lat.")
+    if args.point_lon is not None and not (-180 <= args.point_lon <= 180 and -90 <= args.point_lat <= 90):
+        raise ValueError("Use longitude in [-180, 180] and latitude in [-90, 90].")
     if args.mask_water and not (args.project_root or args.water_mask):
         raise ValueError("--mask-water requires --project-root or an explicit --water-mask GeoTIFF.")
     apply_project_defaults(args)
@@ -1091,15 +1141,17 @@ def main() -> None:
         )
         asf_map_title += f" ({min(asf_dates):%Y-%m-%d} to {max(asf_dates):%Y-%m-%d})"
         if not args.no_timeseries:
-            common_point, asf_series = select_common_representative_point(args, asf_stack, zoom)
-            if common_point is not None:
-                # This guarantees that the star in both maps and both curves in
-                # panel (c) refer to exactly the same physical pixel/location.
-                deformation_point = common_point
-                stable_point = choose_stable_point(args, zoom, deformation_point)
-                print("Using a common ZoomInSAR/ASF representative point for the comparison.")
+            if args.point_lon is None and args.point_file is None:
+                deformation_point, stable_point = interactive_select_two_points(
+                    args, zoom, asf_dates=asf_dates, asf_stack=asf_stack
+                )
+                asf_series = asf_series_at_point(asf_stack, zoom, deformation_point)
+                assert asf_series is not None  # The interactive selector checked this location.
             else:
-                deformation_point, stable_point = choose_zoom_deformation_and_stable_points(args, zoom)
+                deformation_point, asf_series = select_common_representative_point(args, asf_stack, zoom)
+                if deformation_point is None:
+                    raise ValueError("No shared point found in --point-file.")
+                stable_point = choose_stable_point(args, zoom, deformation_point)
             zoom_dates, zoom_deformation_series = load_zoom_timeseries(
                 args.zoom_timeseries_dir, args.zoom_data_dir, *deformation_point
             )
@@ -1108,17 +1160,16 @@ def main() -> None:
             )
             if stable_dates != zoom_dates:
                 raise ValueError("ZoomInSAR time-series dates differ between selected points.")
-            overlap_start, overlap_end = min(asf_dates), max(asf_dates)
-            if sum(overlap_start <= date <= overlap_end for date in zoom_dates) >= 2:
-                zoom_dates, zoom_deformation_series = restrict_to_date_range(
-                    zoom_dates, zoom_deformation_series, overlap_start, overlap_end
-                )
-                _, zoom_stable_series = restrict_to_date_range(
-                    stable_dates, zoom_stable_series, overlap_start, overlap_end
-                )
-            else:
-                print("Fewer than two ZoomInSAR dates overlap ASF. Panel (c) shows ZoomInSAR only.")
-                asf_series = np.asarray([])
+            overlap_start, overlap_end = shared_point_window(
+                asf_dates, asf_series, zoom_dates, zoom_deformation_series
+            )
+            asf_dates, asf_series = restrict_to_date_range(asf_dates, asf_series, overlap_start, overlap_end)
+            zoom_dates, zoom_deformation_series = restrict_to_date_range(
+                zoom_dates, zoom_deformation_series, overlap_start, overlap_end
+            )
+            _, zoom_stable_series = restrict_to_date_range(
+                stable_dates, zoom_stable_series, overlap_start, overlap_end
+            )
     else:
         asf_velocity_layer = choose_subdataset(args.asf_nc, args.asf_velocity_subdataset, "velocity")
         asf_velocity = to_dataarray(reproject_to_zoom(asf_velocity_layer, zoom) * args.asf_velocity_scale,
@@ -1161,7 +1212,10 @@ def main() -> None:
         ):
             projection = "M13c"
             asf_figure = pygmt.Figure()
-            asf_map_points = None
+            asf_map_points = (
+                [(*deformation_point, "Anomalous")]
+                if deformation_point and len(asf_series) else None
+            )
             plot_map(asf_figure, dem, asf_velocity, zoom.region, projection, str(cpt),
                      asf_map_title, asf_map_points, args.transparency, scale_km)
             # Keep panel (a) completely free of a colorbar; the shared colorbar is

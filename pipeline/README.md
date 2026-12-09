@@ -260,6 +260,13 @@ when available. When a direction is specified, downloads are placed in its own
 folder, for example `ASF_overlap_downloads/descending`, so older ascending
 files are not reused.
 
+In automatic ASF mode, click the ZoomInSAR map to preview both products at
+the same location, then press Enter to confirm. Click a second point and
+press Enter again to add the ZoomInSAR reference series. The shared point is
+marked on both output maps and must have at least two valid observations
+per product within the shared date window. For batch runs, supply both
+`--point-lon` and `--point-lat` in decimal degrees.
+
 The default figures are saved outside the dataset folder, directly in:
 
 ```text
