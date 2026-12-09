@@ -230,11 +230,9 @@ your Earthdata account does not appear in the plotting command.
 
 ### Run the automatic comparison
 
-For a scientifically comparable velocity, use the automatic-overlap mode. It
-reads ZoomInSAR's `dates.json`, searches the OPERA DISP catalogue over the map
-footprint and date overlap, automatically selects one compatible orbit/direction/**frame**
-group with the best date coverage, downloads that displacement stack, and fits
-an ASF velocity over exactly that overlap. Because OPERA periodically changes
+Use `--auto-asf` to search the OPERA DISP catalogue over the map footprint,
+select a compatible orbit/direction/**frame** group with the best date coverage,
+and fit ASF velocity from the selected stack's own acquisitions. Because OPERA periodically changes
 the displacement reference acquisition, the script first connects its
 reference-date groups into one relative time series; it does not regress raw
 layers with different reference dates together. It saves
@@ -242,7 +240,7 @@ layers with different reference dates together. It saves
 
 ```bash
 python3 scripts/plot_asf_zoomin_comparison.py \
-  --auto-asf-overlap \
+  --auto-asf \
   --project-root /path/to/project \
   --asf-flight-direction descending
 ```
@@ -254,11 +252,11 @@ With `--project-root`, the script automatically uses `work/dem.tif`,
 If you already know the correct ASF track, optionally add
 `--asf-reference-granule GRANULE_NAME`; otherwise do not use this option.
 Set `--asf-flight-direction` to the same ascending/descending direction as the
-ZoomInSAR input. In automatic mode the script derives **both** ASF and
-ZoomInSAR velocity from the exact ASF overlap dates, so their temporal periods
-are matched. The yellow star in both maps is the same ZoomInSAR representative
-point with valid ASF observations; panel (c) compares the two series at that
-same point. When a direction is specified, downloads are placed in its own
+ZoomInSAR input. The ZoomInSAR map uses the existing full-span
+`mean_los_velocity_mm_per_year.tif`. Each map title reports its own date range
+when available. The existing `--auto-asf-overlap` flag is an alias for
+`--auto-asf`. Panel (c) compares point observations during overlapping coverage
+when available. When a direction is specified, downloads are placed in its own
 folder, for example `ASF_overlap_downloads/descending`, so older ascending
 files are not reused.
 

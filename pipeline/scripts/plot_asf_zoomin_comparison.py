@@ -7,8 +7,8 @@ grid, so the two map panels are directly comparable even if their original
 projections or postings differ.
 
 ASF NetCDFs may be supplied locally or downloaded automatically with an
-Earthdata login. ``--auto-asf-overlap`` uses the overlap between the ZoomInSAR
-date series and available compatible OPERA DISP products. ``--list-asf-subdatasets``
+Earthdata login. ``--auto-asf`` finds compatible OPERA DISP products for the
+map footprint and uses each dataset's own dates. ``--list-asf-subdatasets``
 is useful when a NetCDF contains more than one raster layer.
 """
 
@@ -32,7 +32,6 @@ import rasterio
 import xarray as xr
 from rasterio.transform import array_bounds
 from rasterio.warp import Resampling, reproject
-from scipy.interpolate import griddata
 
 
 DATE_PAIR = re.compile(r"(20\d{6})[_-](20\d{6})")
@@ -63,9 +62,8 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--download-asf-granule", metavar="GRANULE",
                         help=("ASF granule name to download automatically, for example "
                               "20221107_20221213.unw.nc. Requires an Earthdata login."))
-    source.add_argument("--auto-asf-overlap", action="store_true",
-                        help=("Find/download OPERA DISP products on the linked ASF track during the "
-                              "ZoomInSAR/ASF overlapping period, then derive ASF velocity from that stack."))
+    source.add_argument("--auto-asf", "--auto-asf-overlap", dest="auto_asf_overlap", action="store_true",
+                        help="Find/download OPERA DISP products for the map footprint and fit ASF velocity over its own dates.")
     command.add_argument("--asf-download-dir", type=Path,
                          help="Directory for downloaded ASF files (inferred from --project-root when omitted).")
     command.add_argument("--asf-reference-granule",
@@ -306,7 +304,7 @@ def derive_asf_velocity(displacements: np.ndarray, dates: list[datetime]) -> np.
 def download_asf_overlap(zoom_dates: list[datetime], target: GridReference, reference_granule: str | None,
                          flight_direction: str | None,
                          destination: Path, max_products: int) -> list[tuple[Path, datetime]]:
-    """Download compatible OPERA DISP rasters for the ZoomInSAR/ASF time overlap.
+    """Download compatible OPERA DISP rasters for the map footprint.
 
     Products are grouped by orbit/direction so ascending and descending LOS
     observations are never mixed. A requested direction is honored; otherwise
@@ -325,12 +323,9 @@ def download_asf_overlap(zoom_dates: list[datetime], target: GridReference, refe
         reference_direction = product_property(reference[0], "flightDirection")
         if not reference_orbit or not reference_direction:
             raise ValueError(f"ASF reference granule {reference_granule!r} has no orbit/direction metadata.")
-    start, end = min(zoom_dates), max(zoom_dates)
     results = asf_search.search(
         dataset=asf_search.DATASET.OPERA_S1,
         intersectsWith=overlap_wkt(target.region),
-        start=start.strftime("%Y-%m-%dT00:00:00Z"),
-        end=end.strftime("%Y-%m-%dT23:59:59Z"),
         maxResults=max_products + 1,
     )
     groups: dict[tuple[str, str, str], list] = {}
@@ -377,7 +372,7 @@ def download_asf_overlap(zoom_dates: list[datetime], target: GridReference, refe
     selected = list(one_per_date.values())
     if len(selected) < 2:
         raise ValueError(
-            "ASF found fewer than two matching OPERA DISP NetCDF products in the overlap. "
+            "ASF found fewer than two matching OPERA DISP NetCDF products for the map footprint. "
             "A velocity/time-series comparison cannot be made for this interval."
         )
     orbit = product_property(selected[0], "relativeOrbit", "pathNumber")
@@ -869,51 +864,6 @@ def nearest_radar_pixel(data_dir: Path, longitude: float, latitude: float) -> tu
     return int(row), int(col)
 
 
-def load_radar_geolocation(data_dir: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read the native ZoomInSAR longitude/latitude rasters."""
-    shape = load_shape(data_dir)
-    geo_dir = data_dir / "GEO"
-    longitude = np.fromfile(find_geo_file(geo_dir, "lon"), dtype=">f4").reshape(shape)
-    latitude = np.fromfile(find_geo_file(geo_dir, "lat"), dtype=">f4").reshape(shape)
-    return longitude, latitude
-
-
-def geocode_radar_velocity(velocity: np.ndarray, data_dir: Path, target: GridReference) -> np.ndarray:
-    """Interpolate a native-grid ZoomInSAR velocity map to the comparison GeoTIFF grid."""
-    longitude, latitude = load_radar_geolocation(data_dir)
-    valid = (np.isfinite(velocity) & np.isfinite(longitude) & np.isfinite(latitude)
-             & (longitude != 0) & (latitude != 0))
-    if np.count_nonzero(valid) < 4:
-        raise ValueError("Too few valid ZoomInSAR pixels to calculate overlap-period velocity.")
-    height, width = target.data.shape
-    xs = target.transform.c + (np.arange(width) + 0.5) * target.transform.a
-    ys = target.transform.f + (np.arange(height) + 0.5) * target.transform.e
-    grid_x, grid_y = np.meshgrid(xs, ys)
-    points = np.column_stack((longitude[valid], latitude[valid]))
-    regular = griddata(points, velocity[valid], (grid_x, grid_y), method="linear")
-    return regular.astype(np.float32)
-
-
-def overlap_zoom_velocity(timeseries_dir: Path, data_dir: Path, start: datetime, end: datetime,
-                           target: GridReference) -> np.ndarray:
-    """Fit ZoomInSAR velocity from precisely the same date interval as ASF."""
-    require_file(timeseries_dir / "cumulative_los_displacement_m.npy", "ZoomInSAR displacement stack")
-    require_file(timeseries_dir / "dates.json", "ZoomInSAR dates")
-    dates = [datetime.fromisoformat(value) for value in json.loads(
-        (timeseries_dir / "dates.json").read_text(encoding="utf-8")
-    )]
-    stack = np.load(timeseries_dir / "cumulative_los_displacement_m.npy", mmap_mode="r")
-    selected = [index for index, date in enumerate(dates) if start <= date <= end]
-    if len(selected) < 2:
-        raise ValueError(
-            "Fewer than two ZoomInSAR acquisitions fall within the ASF overlap dates; "
-            "cannot make a matched-period velocity comparison."
-        )
-    velocity = derive_asf_velocity(np.asarray(stack[selected], dtype=np.float32),
-                                   [dates[index] for index in selected])
-    return geocode_radar_velocity(velocity * 1000.0, data_dir, target)
-
-
 def load_zoom_timeseries(directory: Path, data_dir: Path, longitude: float, latitude: float) -> tuple[list[datetime], np.ndarray]:
     require_file(directory / "cumulative_los_displacement_m.npy", "ZoomInSAR displacement stack")
     require_file(directory / "dates.json", "ZoomInSAR dates")
@@ -1087,12 +1037,7 @@ def main() -> None:
         raise ValueError("--transparency must be between 0 and 100.")
     if args.no_timeseries and (args.asf_timeseries_nc or (args.zoom_timeseries_dir and not args.auto_asf_overlap)):
         raise ValueError("--no-timeseries cannot be combined with time-series inputs.")
-    if args.auto_asf_overlap and not args.zoom_timeseries_dir:
-        raise ValueError("--auto-asf-overlap needs --zoom-timeseries-dir to determine the overlap dates.")
-    if args.auto_asf_overlap and not args.no_timeseries and not args.zoom_data_dir:
-        raise ValueError("Panel (c) with --auto-asf-overlap needs --zoom-data-dir.")
-    if (not args.auto_asf_overlap and not args.no_timeseries
-            and (not args.zoom_timeseries_dir or not args.zoom_data_dir)):
+    if not args.no_timeseries and (not args.zoom_timeseries_dir or not args.zoom_data_dir):
         raise ValueError(
             "Panel (c) requires --zoom-timeseries-dir and --zoom-data-dir. "
             "ASF time-series files are optional."
@@ -1103,10 +1048,15 @@ def main() -> None:
     if args.water_mask is not None:
         water_mask = args.water_mask.expanduser()
         require_file(water_mask, "SWEETS water-mask GeoTIFF")
-        land = reproject_to_zoom(str(water_mask), zoom, resampling=Resampling.nearest) == 1
-        if not land.any():
+        mask_values = reproject_to_zoom(str(water_mask), zoom, resampling=Resampling.nearest)
+        land_pixels = mask_values == 1
+        if not land_pixels.any():
             raise ValueError(f"Water mask has no land pixels (value 1) on the ZoomInSAR grid: {water_mask}")
-        print(f"Masking both velocity maps using {water_mask}")
+        # The plotting grids reorder north-up raster rows to ascending latitude.
+        # Apply the same conversion to the mask so xarray aligns by coordinates.
+        land = to_dataarray(land_pixels, zoom, "land_mask")
+        print(f"Masking both velocity maps using {water_mask}: "
+              f"keeping {np.count_nonzero(land_pixels):,} of {land_pixels.size:,} grid cells")
     require_file(args.dem, "DEM GeoTIFF")
     dem_name = str(args.dem)
     dem = to_dataarray(reproject_to_zoom(dem_name, zoom), zoom, "dem")
@@ -1124,6 +1074,10 @@ def main() -> None:
         zoom_dates = [datetime.fromisoformat(value) for value in json.loads(
             (args.zoom_timeseries_dir / "dates.json").read_text(encoding="utf-8")
         )]
+    asf_map_title = "(a) ASF/OPERA LOS velocity"
+    zoom_map_title = "(b) ZoomInSAR LOS velocity"
+    if zoom_dates:
+        zoom_map_title += f" ({min(zoom_dates):%Y-%m-%d} to {max(zoom_dates):%Y-%m-%d})"
     if args.auto_asf_overlap:
         records = download_asf_overlap(
             zoom_dates, zoom, args.asf_reference_granule, args.asf_flight_direction,
@@ -1135,11 +1089,7 @@ def main() -> None:
         asf_velocity = to_dataarray(
             derive_asf_velocity(asf_stack, asf_dates) * 1000.0, zoom, "asf_velocity_mm_year"
         )
-        zoom_velocity = to_dataarray(
-            overlap_zoom_velocity(args.zoom_timeseries_dir, args.zoom_data_dir,
-                                  min(asf_dates), max(asf_dates), zoom),
-            zoom, "zoomin_velocity_overlap_mm_year"
-        )
+        asf_map_title += f" ({min(asf_dates):%Y-%m-%d} to {max(asf_dates):%Y-%m-%d})"
         if not args.no_timeseries:
             common_point, asf_series = select_common_representative_point(args, asf_stack, zoom)
             if common_point is not None:
@@ -1159,14 +1109,16 @@ def main() -> None:
             if stable_dates != zoom_dates:
                 raise ValueError("ZoomInSAR time-series dates differ between selected points.")
             overlap_start, overlap_end = min(asf_dates), max(asf_dates)
-            zoom_dates, zoom_deformation_series = restrict_to_date_range(
-                zoom_dates, zoom_deformation_series, overlap_start, overlap_end
-            )
-            stable_dates, zoom_stable_series = restrict_to_date_range(
-                stable_dates, zoom_stable_series, overlap_start, overlap_end
-            )
-            if stable_dates != zoom_dates:
-                raise ValueError("ZoomInSAR clipped time-series dates differ between selected points.")
+            if sum(overlap_start <= date <= overlap_end for date in zoom_dates) >= 2:
+                zoom_dates, zoom_deformation_series = restrict_to_date_range(
+                    zoom_dates, zoom_deformation_series, overlap_start, overlap_end
+                )
+                _, zoom_stable_series = restrict_to_date_range(
+                    stable_dates, zoom_stable_series, overlap_start, overlap_end
+                )
+            else:
+                print("Fewer than two ZoomInSAR dates overlap ASF. Panel (c) shows ZoomInSAR only.")
+                asf_series = np.asarray([])
     else:
         asf_velocity_layer = choose_subdataset(args.asf_nc, args.asf_velocity_subdataset, "velocity")
         asf_velocity = to_dataarray(reproject_to_zoom(asf_velocity_layer, zoom) * args.asf_velocity_scale,
@@ -1204,14 +1156,14 @@ def main() -> None:
         zoom_map_output = args.output.with_name(f"{args.output.stem}_zoomin_velocity{args.output.suffix}")
         scale_km = suitable_scale_km(zoom.region)
         with pygmt.config(
-            FONT_TITLE="18p,Helvetica-Bold",
+            FONT_TITLE="13p,Helvetica-Bold",
             FONT_LABEL="14p,Helvetica", FONT_ANNOT_PRIMARY="12p,Helvetica",
         ):
             projection = "M13c"
             asf_figure = pygmt.Figure()
             asf_map_points = None
             plot_map(asf_figure, dem, asf_velocity, zoom.region, projection, str(cpt),
-                     "(a) ASF/OPERA LOS velocity", asf_map_points, args.transparency, scale_km)
+                     asf_map_title, asf_map_points, args.transparency, scale_km)
             # Keep panel (a) completely free of a colorbar; the shared colorbar is
             # written as a separate figure below, so it can never overlap the basemap.
             asf_figure.savefig(asf_map_output, dpi=300)
@@ -1222,7 +1174,7 @@ def main() -> None:
             if deformation_point and stable_point:
                 zoom_map_points = [(*deformation_point, "Anomalous"), (*stable_point, "Normal")]
             plot_map(zoom_figure, dem, zoom_velocity, zoom.region, projection, str(cpt),
-                     "(b) ZoomInSAR LOS velocity", zoom_map_points, args.transparency, scale_km)
+                     zoom_map_title, zoom_map_points, args.transparency, scale_km)
             # Keep panel (b) completely free of a colorbar as well.
             zoom_figure.savefig(zoom_map_output, dpi=300)
 
