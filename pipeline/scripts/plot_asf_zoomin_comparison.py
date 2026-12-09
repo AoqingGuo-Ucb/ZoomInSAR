@@ -86,6 +86,10 @@ def parser() -> argparse.ArgumentParser:
                          help="ZoomInSAR mean_los_velocity_mm_per_year.tif for panel (b).")
     command.add_argument("--dem", type=Path,
                          help="DEM GeoTIFF; it is resampled to the ZoomInSAR grid.")
+    command.add_argument("--mask-water", action="store_true",
+                         help="Hide water in both velocity maps using PROJECT/work/watermask.tif.")
+    command.add_argument("--water-mask", type=Path,
+                         help="Use this SWEETS water-mask GeoTIFF (1=land, 0=water) in both maps.")
     command.add_argument("--output", type=Path,
                          help="Output PNG or PDF path.")
     command.add_argument("--asf-velocity-subdataset", default=None,
@@ -189,6 +193,8 @@ def apply_project_defaults(args: argparse.Namespace) -> None:
     data = results / "Data" / "ROI" / dataset_name
     args.zoom_velocity = args.zoom_velocity or timeseries / "mean_los_velocity_mm_per_year.tif"
     args.dem = args.dem or root / "work" / "dem.tif"
+    if args.mask_water and args.water_mask is None:
+        args.water_mask = root / "work" / "watermask.tif"
     args.zoom_timeseries_dir = args.zoom_timeseries_dir or timeseries
     args.zoom_data_dir = args.zoom_data_dir or data
     default_downloads = root / "ASF_overlap_downloads"
@@ -479,7 +485,9 @@ def choose_subdataset(path: Path, requested: str | None, kind: str) -> str:
     )
 
 
-def reproject_to_zoom(source_name: str, target: GridReference) -> np.ndarray:
+def reproject_to_zoom(
+    source_name: str, target: GridReference, *, resampling: Resampling = Resampling.bilinear
+) -> np.ndarray:
     """Resample any source raster to the exact ZoomInSAR grid."""
     with rasterio.open(source_name) as source:
         if source.crs is None:
@@ -495,7 +503,7 @@ def reproject_to_zoom(source_name: str, target: GridReference) -> np.ndarray:
             dst_transform=target.transform,
             dst_crs=target.crs,
             dst_nodata=np.nan,
-            resampling=Resampling.bilinear,
+            resampling=resampling,
         )
     return output
 
@@ -1008,7 +1016,7 @@ def plot_map(fig: pygmt.Figure, dem: xr.DataArray, velocity: xr.DataArray, regio
     shade = pygmt.grdgradient(grid=dem, azimuth=315, normalize="t1")
     fig.grdimage(grid=dem, region=region, projection=projection, cmap="gray", shading=shade,
                  frame=["af", f"+t{title}"])
-    fig.grdimage(grid=velocity, cmap=cpt, transparency=transparency)
+    fig.grdimage(grid=velocity, cmap=cpt, transparency=transparency, nan_transparent=True)
     if points:
         for longitude, latitude, role in points:
             if role == "Anomalous":
@@ -1061,6 +1069,8 @@ def plot_zoom_timeseries(fig: pygmt.Figure, zoom_dates: list[datetime],
 
 def main() -> None:
     args = parser().parse_args()
+    if args.mask_water and not (args.project_root or args.water_mask):
+        raise ValueError("--mask-water requires --project-root or an explicit --water-mask GeoTIFF.")
     apply_project_defaults(args)
     if args.download_asf_granule:
         args.asf_nc = download_asf_granule(args.download_asf_granule, args.asf_download_dir)
@@ -1089,6 +1099,14 @@ def main() -> None:
         )
 
     zoom = read_zoom_grid(args.zoom_velocity)
+    land = None
+    if args.water_mask is not None:
+        water_mask = args.water_mask.expanduser()
+        require_file(water_mask, "SWEETS water-mask GeoTIFF")
+        land = reproject_to_zoom(str(water_mask), zoom, resampling=Resampling.nearest) == 1
+        if not land.any():
+            raise ValueError(f"Water mask has no land pixels (value 1) on the ZoomInSAR grid: {water_mask}")
+        print(f"Masking both velocity maps using {water_mask}")
     require_file(args.dem, "DEM GeoTIFF")
     dem_name = str(args.dem)
     dem = to_dataarray(reproject_to_zoom(dem_name, zoom), zoom, "dem")
@@ -1173,6 +1191,10 @@ def main() -> None:
                     )
                 except ValueError as error:
                     print(f"WARNING: ASF point time series unavailable ({error}); continuing with ZoomInSAR only.")
+
+    if land is not None:
+        asf_velocity = asf_velocity.where(land)
+        zoom_velocity = zoom_velocity.where(land)
 
     with tempfile.TemporaryDirectory(prefix="zoomin_asf_") as temporary:
         cpt = Path(temporary) / "velocity.cpt"

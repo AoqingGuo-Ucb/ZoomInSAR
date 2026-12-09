@@ -36,6 +36,7 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import rasterio
+from rasterio.crs import CRS
 from rasterio.warp import transform
 
 try:
@@ -358,6 +359,32 @@ def _sample_geotiff(path: Path, longitude: float, latitude: float) -> float | No
         return value if math.isfinite(value) else None
 
 
+def _hdf_dataset_name(handle: object, final_name: str, parent_text: str) -> str | None:
+    """Find one NISAR metadata dataset by its final name and parent group."""
+    matches: list[str] = []
+    def visit(name: str, item: object) -> None:
+        if isinstance(item, h5py.Dataset) and name.endswith(f"/{final_name}") and parent_text in name:
+            matches.append(name)
+    handle.visititems(visit)
+    return sorted(matches)[0] if matches else None
+
+
+def _hdf_projection_crs(value: object) -> CRS:
+    """Interpret a GSLC projection scalar expressed as EPSG, text, or WKT."""
+    if isinstance(value, np.ndarray) and value.shape == ():
+        value = value.item()
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode("utf-8")
+    if isinstance(value, (int, np.integer)):
+        return CRS.from_epsg(int(value))
+    text = str(value).strip()
+    if text.isdigit():
+        return CRS.from_epsg(int(text))
+    if text.lower().startswith("epsg:"):
+        return CRS.from_epsg(int(text.split(":", 1)[1]))
+    return CRS.from_user_input(text)
+
+
 def automatic_look_vector(project_root: Path, longitude: float, latitude: float) -> tuple[np.ndarray, str]:
     """Find station-local ENU LOS layers produced with the project, if present."""
     # Results are commonly stored in <project>/processing/ZoomInSAR_Results
@@ -456,6 +483,22 @@ def automatic_hdf5_look_vector(project_root: Path, longitude: float, latitude: f
                 if geo.get("latitude") is not None and geo.get("longitude") is not None and geo["latitude"].shape == base.shape and geo["longitude"].shape == base.shape:
                     distance = (geo["latitude"] - latitude) ** 2 + (geo["longitude"] - longitude) ** 2
                     index = np.unravel_index(np.nanargmin(distance), distance.shape)
+                # Standard NISAR GSLC radarGrid metadata has projected x/y
+                # coordinate vectors but not full latitude/longitude arrays.
+                # Use those coordinates to select the station-local metadata
+                # cell rather than reducing an entire image to its median.
+                if index is None and base.ndim == 3:
+                    x_name = _hdf_dataset_name(handle, "xCoordinates", "/metadata/radarGrid")
+                    y_name = _hdf_dataset_name(handle, "yCoordinates", "/metadata/radarGrid")
+                    projection_name = _hdf_dataset_name(handle, "projection", "/metadata/radarGrid")
+                    if x_name and y_name and projection_name:
+                        x_values = np.asarray(handle[x_name][...], dtype=float)
+                        y_values = np.asarray(handle[y_name][...], dtype=float)
+                        projection = _hdf_projection_crs(handle[projection_name][()])
+                        x_station, y_station = transform("EPSG:4326", projection, [longitude], [latitude])
+                        column = int(np.nanargmin(np.abs(x_values - x_station[0])))
+                        row = int(np.nanargmin(np.abs(y_values - y_station[0])))
+                        index = (base.shape[0] // 2, row, column)
                 def sample(component: str) -> float:
                     array = values[component]
                     return float(array[index]) if index is not None and array.shape == base.shape else float(np.nanmedian(array))
@@ -466,7 +509,7 @@ def automatic_hdf5_look_vector(project_root: Path, longitude: float, latitude: f
                 if not math.isfinite(magnitude) or magnitude == 0:
                     continue
                 vector /= magnitude
-                sampling = "nearest geolocation-grid point" if index is not None else "spatial median"
+                sampling = "nearest station-local radarGrid metadata cell" if index is not None else "spatial median"
                 return vector, f"GSLC geometry ({sampling}): {path}"
         except (OSError, ValueError):
             continue
