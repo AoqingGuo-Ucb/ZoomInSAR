@@ -626,11 +626,11 @@ def interactive_select_two_points(
     args: argparse.Namespace, target: GridReference,
     *, asf_dates: list[datetime] | None = None, asf_stack: np.ndarray | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Interactively inspect and confirm anomalous-change and normal-subsidence points.
+    """Interactively inspect and confirm moving and stable points.
 
     Stage 1: left-click as many candidates as desired, then press Enter to
-    confirm the anomalous-change point.  Stage 2: continue testing candidates and
-    press Enter again to confirm the normal-subsidence point.  Escape
+    confirm the moving point.  Stage 2: continue testing candidates and
+    press Enter again to confirm the stable point.  Escape
     cancels the selector.  The time-series panel updates after every click.
     """
     try:
@@ -666,11 +666,11 @@ def interactive_select_two_points(
 
     def update_instructions() -> None:
         if state["stage"] == "deformation":
-            map_ax.set_title("1/2: Test anomalous-change points; Enter = confirm")
-            ts_ax.set_title("Anomalous-change-point candidate")
+            map_ax.set_title("1/2: Test moving points; Enter = confirm")
+            ts_ax.set_title("Moving point candidate")
         else:
-            map_ax.set_title("2/2: Test normal-subsidence points; Enter = confirm")
-            ts_ax.set_title("Normal-subsidence-point candidate")
+            map_ax.set_title("2/2: Test stable points; Enter = confirm")
+            ts_ax.set_title("Stable point candidate")
 
     update_instructions()
 
@@ -704,21 +704,23 @@ def interactive_select_two_points(
         tested_artist.set_offsets(np.column_stack([tested_x, tested_y]))
         if state["current_marker"] is not None:
             state["current_marker"].remove()
-        marker = "*" if state["stage"] == "deformation" else "o"
-        face = "yellow" if state["stage"] == "deformation" else "white"
+        moving = state["stage"] == "deformation"
+        marker, color = ("o", "blue") if moving else ("^", "black")
         state["current_marker"] = map_ax.scatter(
-            [point[0]], [point[1]], marker=marker, s=180 if marker == "*" else 110,
-            c=face, edgecolors="black", linewidths=0.9, zorder=6
+            [point[0]], [point[1]], marker=marker, s=110, c=color,
+            edgecolors="white", linewidths=0.9, zorder=6
         )
         state["point"] = point
 
         ts_ax.clear()
-        ts_ax.plot(dates, values, "o-", markersize=3, linewidth=1.2, label="ZoomInSAR")
+        role = "Moving point" if moving else "Stable point"
+        ts_ax.plot(dates, values, marker=marker, color=color, markersize=3,
+                   linewidth=1.2, label=f"ZoomInSAR {role.lower()}")
         if preview_asf is not None:
-            ts_ax.plot(*preview_asf, "k.-", linewidth=1.2, label="ASF/OPERA")
-            ts_ax.legend()
+            ts_ax.plot(*preview_asf, color="darkorange", marker="s", markersize=3,
+                       linewidth=1.2, label="ASF/OPERA at moving point")
+            ts_ax.legend(loc="lower left")
         ts_ax.axhline(0, color="0.65", linewidth=0.8)
-        role = "Anomalous-change" if state["stage"] == "deformation" else "Normal subsidence"
         ts_ax.set_title(f"{role} candidate: {point[0]:.5f}, {point[1]:.5f}")
         ts_ax.set_xlabel("Time (YYYY)")
         ts_ax.set_ylabel("Relative LOS displacement (m)")
@@ -737,24 +739,24 @@ def interactive_select_two_points(
                     state["current_marker"].remove()
                     state["current_marker"] = None
                 deformation_artist = map_ax.scatter(
-                    [point[0]], [point[1]], marker="*", s=180, c="yellow",
-                    edgecolors="black", linewidths=0.9, zorder=6,
-                    label="Anomalous-change point"
+                    [point[0]], [point[1]], marker="o", s=110, c="blue",
+                    edgecolors="white", linewidths=0.9, zorder=6,
+                    label="Moving point"
                 )
                 state["stage"] = "reference"
                 state["point"] = None
                 update_instructions()
                 ts_ax.clear()
-                ts_ax.set_title("Click candidates for the normal-subsidence point")
+                ts_ax.set_title("Click candidates for the stable point")
                 ts_ax.set_xlabel("Time (YYYY)")
                 ts_ax.set_ylabel("Relative LOS displacement (m)")
                 ts_ax.grid(alpha=0.25)
                 fig.canvas.draw_idle()
-                print("Anomalous-change point confirmed. Now choose the normal-subsidence point; "
+                print("Moving point confirmed. Now choose the stable point; "
                       "press Enter a second time to confirm it.")
             else:
                 state["reference"] = state["point"]
-                print("Normal-subsidence point confirmed. Both selections are complete.")
+                print("Stable point confirmed. Both selections are complete.")
                 plt.close(fig)
         elif event.key == "escape":
             plt.close(fig)
@@ -766,8 +768,8 @@ def interactive_select_two_points(
 
     if state["deformation"] is None or state["reference"] is None:
         raise ValueError(
-            "Both points must be confirmed: click/inspect an anomalous-change point and press Enter, "
-            "then click/inspect a normal-subsidence point and press Enter again."
+            "Both points must be confirmed: click a moving point and press Enter, "
+            "then click a stable point and press Enter again."
         )
     return state["deformation"], state["reference"]  # type: ignore[return-value]
 
@@ -1014,17 +1016,15 @@ def plot_map(fig: pygmt.Figure, dem: xr.DataArray, velocity: xr.DataArray, regio
     fig.grdimage(grid=velocity, cmap=cpt, transparency=transparency, nan_transparent=True)
     if points:
         for longitude, latitude, role in points:
-            if role == "Anomalous":
-                # Open red circle, matching the anomalous-change series in panel (c).
+            if role == "Moving":
                 fig.plot(
-                    x=longitude, y=latitude, style="c0.32c", fill="white",
-                    pen="1.4p,red", label="Anomalous-change point",
+                    x=longitude, y=latitude, style="c0.32c", fill="blue",
+                    pen="0.8p,white", label="Moving point",
                 )
             else:
-                # Open blue triangle, matching the normal-subsidence series in panel (c).
                 fig.plot(
-                    x=longitude, y=latitude, style="t0.34c", fill="white",
-                    pen="1.4p,blue", label="Normal subsidence point",
+                    x=longitude, y=latitude, style="t0.34c", fill="black",
+                    pen="0.8p,white", label="Stable point",
                 )
         fig.legend(position="jBL+o0.18c", box="+gwhite@80+p0.25p")
     # Put the scale bar in the upper-left blank map area, away from the colorbar.
@@ -1054,14 +1054,13 @@ def plot_zoom_timeseries(fig: pygmt.Figure, zoom_dates: list[datetime],
                "+t(c) ZoomInSAR representative-point LOS displacement time series"],
     )
     if asf_dates and asf_values is not None:
-        fig.plot(x=asf_dates, y=asf_values, pen="1.3p,black",
-                 style="c0.10c", fill="black", label="ASF/OPERA")
-    # Keep marker identity consistent with panel (b): open red circle / open blue triangle.
-    fig.plot(x=zoom_dates, y=deformation_values, pen="1.2p,red",
-             style="c0.13c", fill="white", label="Anomalous-change point")
-    fig.plot(x=zoom_dates, y=stable_values, pen="1.2p,blue",
-             style="t0.15c", fill="white", label="Normal subsidence point")
-    fig.legend(position="jTR+o0.2c", box="+gwhite+p0.25p")
+        fig.plot(x=asf_dates, y=asf_values, pen="1.3p,255/140/0",
+                 style="s0.10c", fill="255/140/0", label="ASF/OPERA at moving point")
+    fig.plot(x=zoom_dates, y=deformation_values, pen="1.2p,blue",
+             style="c0.13c", fill="blue", label="Moving point")
+    fig.plot(x=zoom_dates, y=stable_values, pen="1.2p,black",
+             style="t0.15c", fill="black", label="Stable point")
+    fig.legend(position="jBL+o0.2c", box="+gwhite+p0.25p")
 
 def main() -> None:
     args = parser().parse_args()
@@ -1213,7 +1212,7 @@ def main() -> None:
             projection = "M13c"
             asf_figure = pygmt.Figure()
             asf_map_points = (
-                [(*deformation_point, "Anomalous")]
+                [(*deformation_point, "Moving")]
                 if deformation_point and len(asf_series) else None
             )
             plot_map(asf_figure, dem, asf_velocity, zoom.region, projection, str(cpt),
@@ -1226,7 +1225,7 @@ def main() -> None:
             # Show both time-series locations only on the ZoomInSAR map.
             zoom_map_points = None
             if deformation_point and stable_point:
-                zoom_map_points = [(*deformation_point, "Anomalous"), (*stable_point, "Normal")]
+                zoom_map_points = [(*deformation_point, "Moving"), (*stable_point, "Stable")]
             plot_map(zoom_figure, dem, zoom_velocity, zoom.region, projection, str(cpt),
                      zoom_map_title, zoom_map_points, args.transparency, scale_km)
             # Keep panel (b) completely free of a colorbar as well.
@@ -1262,8 +1261,8 @@ def main() -> None:
         print(f"Wrote {colorbar_output}")
     print(f"Wrote {zoom_map_output}")
     if deformation_point and stable_point:
-        print(f"Anomalous-change point:      lon={deformation_point[0]:.6f}, lat={deformation_point[1]:.6f}")
-        print(f"Normal subsidence point:     lon={stable_point[0]:.6f}, lat={stable_point[1]:.6f}")
+        print(f"Moving point: lon={deformation_point[0]:.6f}, lat={deformation_point[1]:.6f}")
+        print(f"Stable point: lon={stable_point[0]:.6f}, lat={stable_point[1]:.6f}")
         print(f"Wrote {timeseries_output}")
 
 
